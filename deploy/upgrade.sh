@@ -9,19 +9,19 @@ drop=/etc/systemd/system/shiti.service.d
 ip=124.220.190.67
 [[ -x $app/runtime/bin/node && -f $db && -f $conf ]] || { echo '未找到旧版拾题安装'; exit 1; }
 "$app/runtime/bin/node" --check server.js
-"$app/runtime/bin/node" -e 'require("./minimax");require("express");require("multer");require.resolve("lucide");require("node:sqlite")'
+"$app/runtime/bin/node" -e 'require("./model");require("express");require("multer");require.resolve("lucide");require("node:sqlite")'
 if [[ ! -r /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc ]]; then
  export DEBIAN_FRONTEND=noninteractive
  apt-get update
  apt-get install -y fonts-noto-cjk
 fi
 nginx -t
-backup=$(mktemp -d /var/backups/shiti-minimax.XXXXXXXX)
+backup=$(mktemp -d /var/backups/shiti-gptsapi.XXXXXXXX)
 echo "升级备份 $backup"
 cp -a "$app" "$backup/app"
 cp -a "$conf" "$backup/shiti.conf"
 install -d -m 755 "$drop"
-for name in openai.conf external.conf minimax.conf; do
+for name in openai.conf external.conf minimax.conf gptsapi.conf; do
  if [[ -f $drop/$name ]]; then cp -a "$drop/$name" "$backup/$name"; fi
 done
 # Replace only the old port 80 server block from the original installer.
@@ -47,7 +47,7 @@ rollback(){
  # Keep the previous writer compatible with the added column after rollback.
  sed -i 's/INSERT INTO questions VALUES(?,?,?,?,?,?,?,?,?)/INSERT INTO questions(job,num,page,type,points,correct,category,reason,solution) VALUES(?,?,?,?,?,?,?,?,?)/g' "$app/server.js"
  cp -a "$backup/shiti.conf" "$conf"
- for name in openai.conf external.conf minimax.conf; do
+ for name in openai.conf external.conf minimax.conf gptsapi.conf; do
    if [[ -f $drop/$name ]]; then mv "$drop/$name" "$backup/failed-$name"; fi
    if [[ -f $backup/$name ]]; then cp -a "$backup/$name" "$drop/"; fi
  done
@@ -56,34 +56,36 @@ rollback(){
  nginx -t && systemctl reload nginx
  exit 1
 }
-bash configure-minimax.sh --keep
+env -u API_KEY bash configure-gptsapi.sh --keep
 systemctl stop shiti
 trap rollback ERR
 sqlite3 "$db" ".backup '$backup/store.sqlite'"
 if [[ -f $drop/openai.conf ]]; then mv "$drop/openai.conf" "$backup/disabled-openai.conf"; fi
 if [[ -f $app/openai.js ]]; then mv "$app/openai.js" "$backup/disabled-openai.js"; fi
 if [[ -f $drop/external.conf ]]; then mv "$drop/external.conf" "$backup/disabled-external.conf"; fi
-cat >"$drop/minimax.conf" <<'UNIT'
+if [[ -f $drop/minimax.conf ]]; then mv "$drop/minimax.conf" "$backup/disabled-minimax.conf"; fi
+cat >"$drop/gptsapi.conf" <<'UNIT'
 [Service]
 Environment=SECURE_COOKIE=auto TRUST_LOOPBACK=1
-EnvironmentFile=/etc/shiti/minimax.env
+EnvironmentFile=
+EnvironmentFile=/etc/shiti/gptsapi.env
 UnsetEnvironment=OPENAI_API_KEY OPENAI_MODEL WORKER_KEY
 UNIT
 mv "$app/node_modules" "$backup/previous-modules"
 cp -R node_modules "$app/"
 chown -R root:root "$app/node_modules"
 chmod -R a+rX,go-w "$app/node_modules"
-install -m 644 server.js minimax.js package*.json "$app/"
-install -m 700 configure-minimax.sh "$app/"
+install -m 644 server.js model.js package*.json "$app/"
+install -m 700 configure-gptsapi.sh "$app/"
 install -m 644 public/* "$app/public/"
 install -m 644 "$backup/new.conf" "$conf"
 nginx -t
 systemctl daemon-reload
 systemctl start shiti
-curl -fsS --retry 6 --retry-connrefused http://127.0.0.1:3000/api/health | grep -q '"processing":"minimax","configured":true'
+curl -fsS --retry 6 --retry-connrefused http://127.0.0.1:3000/api/health | grep -q '"processing":"gptsapi","configured":true,"version":"subject-v3"'
 systemctl reload nginx
 sleep 1
-curl -fsS -H "Host: $ip" http://127.0.0.1/api/health | grep -q '"processing":"minimax","configured":true'
+curl -fsS -H "Host: $ip" http://127.0.0.1/api/health | grep -q '"processing":"gptsapi","configured":true,"version":"subject-v3"'
 curl -fsS -H "Host: $ip" http://127.0.0.1/ | grep -q '拾题'
 trap - ERR
 echo "升级成功 http://$ip/ 和 http://$ip/api/health"

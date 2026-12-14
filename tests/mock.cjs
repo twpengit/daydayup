@@ -2,21 +2,25 @@ const assert = require("node:assert/strict");
 let attempt = 0,
   batches = 0;
 global.fetch = async (url, opts) => {
-  assert.equal(url, "https://api.minimax.cn/v1/responses");
+  assert.equal(url, "https://api.gptsapi.net/v1/responses");
   assert.equal(opts.headers.Authorization, "Bearer mock-token");
   const b = JSON.parse(opts.body);
-  assert.equal(b.model, "MiniMax-M4");
-  assert.equal(b.reasoning.effort, "medium");
+  assert.equal(b.model, "gpt-6.3-astra");
+  assert.equal(b.store, false);
   assert(!b.text);
   assert.equal(b.stream, true);
   const input = b.input[0].content;
   let result;
   if (b.instructions.includes("exam_analysis")) {
+    assert.equal(JSON.parse(input[0].text).学科, undefined);
+    assert.equal(JSON.parse(input[0].text).年级, "高一");
     const images = input.filter((p) => p.type === "input_image");
     assert.equal(images.length, 2);
     assert(
-      images.every((p) =>
-        p.image_url.url.startsWith("data:image/jpeg;base64,"),
+      images.every(
+        (p) =>
+          p.detail === "high" &&
+          p.image_url.startsWith("data:image/jpeg;base64,"),
       ),
     );
     const q = {
@@ -26,10 +30,16 @@ global.fetch = async (url, opts) => {
       correct: false,
       category: "审题",
       reason: "漏看条件",
+      reflection: {
+        habit: "先圈出自变量范围。",
+        mindset: "是否看到熟悉的函数就立即代入？",
+        attitude: "提交前把答案与定义域对照一次。",
+      },
       rootCause: "没有把定义域作为约束，代入前先检查取值范围。",
       solution: "代入",
     };
     result = {
+      subject: "数学",
       report: "复习函数",
       problem: "缺页，第17题后续和第18至21题未提供。",
       questions: [q, { ...q, correct: true, page: ++attempt === 1 ? 3 : 1 }],

@@ -107,6 +107,13 @@ const demo = [
       correct,
       category: correct ? "" : k % 2 ? "概念混淆" : "解题方法错误",
       reason: correct ? "" : reason,
+      reflection: correct
+        ? null
+        : {
+            habit: "核对“" + point + "”的适用条件，圈出题目要求。",
+            mindset: "当时是按题意逐步判断，还是凭熟悉的题型直接作答？",
+            attitude: "遮住解析独立重做，再解释修改依据。",
+          },
       rootCause: correct
         ? ""
         : {
@@ -147,10 +154,14 @@ let user,
   filters = {},
   timer,
   selected;
-async function api(url, data) {
+async function api(url, data, method = data ? "POST" : "GET") {
   const form = data instanceof FormData;
   const r = await fetch("/api/" + url, {
-    method: data ? "POST" : "GET",
+    method,
+    signal:
+      !data && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(20000)
+        : undefined,
     headers: {
       "X-App": "study",
       ...(!form && { "Content-Type": "application/json" }),
@@ -176,13 +187,23 @@ function modal(title, html, wide = false) {
 const select = (name, items, label, value) =>
   `<select name="${name}" aria-label="${label || name}">${label ? `<option value="">${label}</option>` : ""}${items.map((x) => `<option ${value === x ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>`;
 const pair = (a, b) => `<div class="pair">${a + b}</div>`;
-const fields = () =>
+const fields = (uploading = false) =>
   pair(
     "<label>学科" +
-      select("subject", subjects, "", filters.subject) +
+      select(
+        "subject",
+        subjects,
+        uploading ? "根据照片自动识别" : "",
+        uploading ? "" : filters.subject,
+      ) +
       "</label>",
     "<label>年级" +
-      select("grade", grades, "", filters.grade || "八年级") +
+      select(
+        "grade",
+        grades,
+        "",
+        uploading ? "高一" : filters.grade || "高一",
+      ) +
       "</label>",
   );
 const dates = () =>
@@ -193,16 +214,17 @@ const dates = () =>
 function form(title, html, button, submit) {
   modal(
     title,
-    `<form>${html}<div class="error"></div><button class="primary">${button}</button></form>`,
+    `<form>${html}<div class="error" role="alert"></div><button type="submit" class="primary">${button}</button></form>`,
   );
   $("form").onsubmit = async (e) => {
     e.preventDefault();
     const el = e.currentTarget,
       btn = el.querySelector(".primary");
+    if (btn.disabled) return;
     btn.disabled = true;
     try {
       await submit(new FormData(el));
-      dialog.close();
+      if (el.isConnected) dialog.close();
     } catch (err) {
       el.querySelector(".error").textContent = err.message;
     } finally {
@@ -224,12 +246,105 @@ function login(create = false) {
     },
   );
 }
+function sendPhotos(data, button, cancel) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/jobs");
+    xhr.setRequestHeader("X-App", "study");
+    xhr.responseType = "json";
+    xhr.timeout = 300000;
+    const uncertain = "未确认提交结果，请检查分析记录，或在本窗口重试。";
+    let timer,
+      receiptTimer,
+      finished = false;
+    async function lookup() {
+      const controller = new AbortController();
+      const limit = setTimeout(() => controller.abort(), 4500);
+      try {
+        const response = await fetch(
+          "/api/submissions/" + data.get("requestId"),
+          { signal: controller.signal, cache: "no-store" },
+        );
+        if (response.ok) {
+          const receipt = await response.json();
+          if (receipt?.job && receipt.id === receipt.job.id) return receipt;
+        }
+      } catch {
+      } finally {
+        clearTimeout(limit);
+      }
+    }
+    async function confirmUpload() {
+      const receipt = await lookup();
+      if (finished) return;
+      if (receipt) {
+        resolve(receipt);
+        xhr.abort();
+      } else receiptTimer = setTimeout(confirmUpload, 5000);
+    }
+    receiptTimer = setTimeout(confirmUpload, 5000);
+    function progress(text) {
+      button.textContent = text;
+      clearTimeout(timer);
+      timer = setTimeout(() => xhr.abort(), 30000);
+    }
+    xhr.upload.onprogress = (e) =>
+      progress(
+        e.lengthComputable
+          ? "正在上传 " + Math.floor((e.loaded * 100) / e.total) + "%"
+          : "正在上传照片…",
+      );
+    xhr.upload.onload = () => progress("上传完成，正在确认任务…");
+    xhr.onerror = () => recover("网络连接失败。");
+    xhr.onabort = () => reject(Error("上传已取消或长时间无响应。" + uncertain));
+    xhr.ontimeout = () => recover("上传超时。");
+    xhr.onloadend = () => {
+      finished = true;
+      clearTimeout(timer);
+      clearTimeout(receiptTimer);
+    };
+    async function recover(message) {
+      button.textContent = "正在核对提交记录…";
+      const receipt = await lookup();
+      if (receipt) resolve(receipt);
+      else reject(Error(message + uncertain));
+    }
+    xhr.onload = () => {
+      const result = xhr.response;
+      if (xhr.status >= 200 && xhr.status < 300 && Number.isInteger(result?.id))
+        return resolve(result);
+      if (xhr.status >= 500 || xhr.status === 0)
+        return recover("服务器响应异常（HTTP " + xhr.status + "）。");
+      const hints = {
+        401: "登录已过期，请重新登录。",
+        413: "上传文件过大，请减少照片数量或压缩图片。",
+        429: "请等待已有任务完成后再提交。",
+      };
+      reject(
+        Error(
+          result?.error ||
+            hints[xhr.status] ||
+            "服务器响应异常（HTTP " + xhr.status + "）。" + uncertain,
+        ),
+      );
+    };
+    cancel.onclick = () => xhr.abort();
+    progress("正在上传照片…");
+    try {
+      xhr.send(data);
+    } catch (e) {
+      clearTimeout(timer);
+      clearTimeout(receiptTimer);
+      reject(e);
+    }
+  });
+}
 function upload(list = []) {
   if (!user) return login();
   const files = [];
   form(
     "上传试题",
-    `<label>试卷名称<input name="title" maxlength="200" required placeholder="请输入试卷名称"></label>${fields()}<div class="between">试题照片<small id="photoCount" aria-live="polite"></small></div>
+    `<label>试卷名称<input name="title" maxlength="200" required placeholder="请输入试卷名称"></label>${fields(true)}<div class="between">试题照片<small id="photoCount" aria-live="polite"></small></div>
     <input id="picker" hidden type="file" multiple accept="image/jpeg,image/png,image/webp">
     <div class="pair photo-actions">
     <button type="button" class="outline" id="choose">${icon("images")}选择照片</button>
@@ -237,18 +352,62 @@ function upload(list = []) {
     <div id="cameraView" hidden><video muted autoplay playsinline></video><div class="pair">
     <button type="button" class="outline" id="shutter" disabled>拍一张</button>
     <button type="button" class="outline" id="finish">结束拍摄</button></div></div>
-    <small>单题、部分页面或整卷均可，按添加顺序批改。每张限 12 MB，支持 JPG、PNG 和 WebP。提交后照片将发送至 MiniMax 分析，请先遮挡姓名、学号等个人信息。</small><div id="files"></div>`,
+    <small>提交后自动识别学科，也可手动选择。请将不同学科分开提交。单题、部分页面或整卷均可。每张限 12 MB，支持 JPG、PNG 和 WebP。提交后照片将发送至 GPTsAPI 分析，请先遮挡姓名、学号等个人信息。</small><div id="files"></div><button id="cancelUpload" type="button" hidden>取消上传</button>`,
     "提交 AI 分析",
     async (f) => {
       if (!files.length) throw Error("请选择试题照片");
       f.set("kind", "analysis");
       files.forEach((x) => f.append("photos", x));
-      await api("jobs", f);
-      await refresh();
+      stopCamera();
+      error.textContent = "";
+      const signature = JSON.stringify([
+        f.get("title"),
+        f.get("subject"),
+        f.get("grade"),
+        urls,
+      ]);
+      if (signature !== lastSignature) {
+        requestId = Array.from(
+          crypto.getRandomValues(new Uint8Array(16)),
+          (n) => n.toString(16).padStart(2, "0"),
+        ).join("");
+        lastSignature = signature;
+      }
+      f.set("requestId", requestId);
+      const cancel = $("#cancelUpload"),
+        close = dialog.querySelector("[data-a=close]");
+      const controls = [
+        ...submit.form.querySelectorAll("input,select,button:enabled"),
+        close,
+      ].filter((x) => x !== cancel);
+      controls.forEach((c) => (c.disabled = true));
+      submit.classList.add("uploading");
+      submit.setAttribute("aria-live", "polite");
+      cancel.hidden = false;
+      dialog.oncancel = (e) => e.preventDefault();
+      let result;
+      try {
+        result = await sendPhotos(f, submit, cancel);
+      } finally {
+        dialog.oncancel = null;
+        controls.forEach((c) => (c.disabled = false));
+        submit.classList.remove("uploading");
+        cancel.hidden = true;
+        cancel.onclick = null;
+        submit.textContent = "提交 AI 分析";
+      }
+      refreshVersion++;
+      if (result.job)
+        jobs = [result.job, ...jobs.filter((j) => j.id !== result.id)];
       render(0);
-      toast("已加入 AI 分析队列");
+      toast("已收到分析任务 #" + result.id);
+      if (!result.job)
+        refresh()
+          .then(list)
+          .catch(() => toast("任务已提交，请刷新页面查看。"));
     },
   );
+  let lastSignature, requestId;
   const picker = $("#picker"),
     camera = $("#camera"),
     preview = $("#cameraView"),
@@ -346,7 +505,12 @@ function upload(list = []) {
           height: { ideal: 1920 },
         },
       });
-      if (!dialog.open || !video.isConnected || files.length >= 12) {
+      if (
+        submit.disabled ||
+        !dialog.open ||
+        !video.isConnected ||
+        files.length >= 12
+      ) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -413,7 +577,7 @@ function analyses(f) {
 function practice() {
   form(
     "创建巩固试卷",
-    `<label>试卷名称<input required name="title" maxlength="200" value="错题专项巩固练习"></label>${fields()}<small>按原试卷分析日期筛选，可留空。匹配的错题解析将发送至 MiniMax 出题，参考答案附在试卷末尾。</small>${pair(...dates())}<div id="conditions"></div><label>出题数量<input required type="number" name="count" min="1" max="100" value="10"></label><p id="matches" class="muted"></p>`,
+    `<label>试卷名称<input required name="title" maxlength="200" value="错题专项巩固练习"></label>${fields()}<small>按原试卷分析日期筛选，可留空。匹配的错题解析将发送至 GPTsAPI 出题，参考答案附在试卷末尾。</small>${pair(...dates())}<div id="conditions"></div><label>出题数量<input required type="number" name="count" min="1" max="100" value="10"></label><p id="matches" class="muted"></p>`,
     user ? "提交 AI 出题请求" : "登录后提交",
     async (f) => {
       if (!user) {
@@ -510,7 +674,7 @@ function row(j) {
   ];
   const done = j.status === "done",
     open = `data-a="view" data-id="${j.id}"`;
-  return `<tr><td><button class="rowtitle" ${open}><span class="tile" style="background:${bg};color:${c}">${icon(ic)}</span>${esc(j.title)}</button></td><td>${esc(j.subject)}</td><td>${esc(j.grade)}</td><td>${date(j.created)}</td><td>${tab ? j.details.count + " 题" : done ? `<div class="meter"><div class="track"><div style="width:${j.accuracy}%;background:${j.accuracy >= 90 ? "#21bc95" : j.accuracy < 80 ? "#ffa84a" : "#4c83ff"}"></div></div>${j.accuracy}%</div>` : "—"}</td><td>${status(j)}</td><td><button class="action" ${open}>${done ? (tab ? "查看试卷" : "查看报告") : "查看详情"}${icon("chevron-right")}</button></td></tr>`;
+  return `<tr><td><button class="rowtitle" ${open}><span class="tile" style="background:${bg};color:${c}">${icon(ic)}</span>${esc(j.title)}</button></td><td>${esc(j.subject)}</td><td>${esc(j.grade)}</td><td>${date(j.created)}</td><td>${tab ? j.details.count + " 题" : done ? `<div class="meter"><div class="track"><div style="width:${j.accuracy}%;background:${j.accuracy >= 90 ? "#21bc95" : j.accuracy < 80 ? "#ffa84a" : "#4c83ff"}"></div></div>${j.accuracy}%</div>` : "—"}</td><td>${status(j)}</td><td><div class="rowActions"><button class="action" ${open}>${done ? (tab ? "查看试卷" : "查看报告") : "查看详情"}${icon("chevron-right")}</button>${user && !tab ? `<button class="removeRecord" data-a="remove" data-id="${j.id}" aria-label="删除分析记录 ${esc(j.title)}">删除</button>` : ""}</div></td></tr>`;
 }
 function list() {
   if (tab === 2) return stats();
@@ -525,6 +689,7 @@ function list() {
   );
   $(".count").textContent = rows.length;
   const n = Math.ceil(rows.length / 6);
+  page = Math.max(1, Math.min(n, page));
   $("#content").innerHTML = `<section class="card">${
     rows.length
       ? `<table><thead><tr>${["试卷名称", "学科", "年级", tab ? "创建时间" : "上传时间", tab ? "题目数量" : "正确率", tab ? "出题状态" : "分析状态", "操作"].map((x) => "<th>" + x + "</th>").join("")}</tr></thead><tbody>${rows
@@ -676,7 +841,7 @@ function view(id) {
   if (!done) {
     modal(
       j.title,
-      `<div class="stack"><div>${status(j)}</div><p>${esc(j.error || "AI 正在排队或处理中，完成后自动更新。")}</p>${j.status === "failed" ? '<button class="primary" data-a="retry">重新提交</button>' : ""}${j.photos.length ? zoomBar + `<div class="viewer">${j.photos.map((x, i) => `<img alt="第 ${i + 1} 页" src="${x}">`).join("")}</div>` : ""}</div>`,
+      `<div class="stack"><div>${status(j)}</div><p>${esc(j.error || "AI 正在排队或处理中，完成后自动更新。")}</p>${j.status === "failed" ? '<button class="primary" data-a="retry">重新提交</button>' : ""}${j.status === "failed" && (j.error?.includes("HTTP_504") || j.details?.compact) ? `<button class="primary" data-a="compact">小批量重试</button><small>${j.kind === "analysis" ? "逐张精简批改，跨页题可能被跳过。" : "每批最多生成 3 题。"}重试会重新处理整项任务，可能产生多次调用费用。</small>` : ""}${j.photos.length ? zoomBar + `<div class="viewer">${j.photos.map((x, i) => `<img alt="第 ${i + 1} 页" src="${x}">`).join("")}</div>` : ""}</div>`,
       true,
     );
     if (j.photos.length) setupZoom();
@@ -716,7 +881,7 @@ function view(id) {
       qs
         .map(
           (q) =>
-            `<div class="box"><div class="between"><button class="pill" data-p="${q.page}">第 ${q.page} 页 · 查看原题</button>${esc(q.type)}</div><p>${esc(q.points.join("、"))}</p>${q.correct ? "回答正确" : `<div class="cause"><b>错误分类</b> <span>${esc(q.category)}</span><p><b>具体错误</b> ${esc(q.reason)}</p><b>本质原因</b> ${esc(q.rootCause || "历史报告未单独分析本质原因。")}</div>`}<b>解析</b> ${esc(q.solution)}</div>`,
+            `<div class="box"><div class="between"><button class="pill" data-p="${q.page}">第 ${q.page} 页 · 查看原题</button>${esc(q.type)}</div><p>${esc(q.points.join("、"))}</p>${q.correct ? "回答正确" : `<div class="cause"><b>错误分类</b> <span>${esc(q.category)}</span><p><b>具体错误</b> ${esc(q.reason)}</p><b>本质原因</b> ${esc(q.rootCause || "历史报告未单独分析本质原因。")}</div>${q.reflection ? `<div class="reflection"><b>学习复盘</b><p><strong>作答习惯</strong> ${esc(q.reflection.habit)}</p><p><strong>心理自查</strong> ${esc(q.reflection.mindset)}</p><p><strong>学习态度</strong> ${esc(q.reflection.attitude)}</p></div>` : ""}`}<b>解析</b> ${esc(q.solution)}</div>`,
         )
         .join("");
     $(".report").onclick = (e) => {
@@ -733,10 +898,12 @@ function view(id) {
   photo(j.questions.find((q) => !q.correct)?.page || 1);
   report();
 }
+let refreshVersion = 0;
 async function refresh() {
-  const u = user;
+  const u = user,
+    version = refreshVersion;
   const result = user ? await api("jobs") : demo;
-  if (u === user) jobs = result;
+  if (u === user && version === refreshVersion) jobs = result;
 }
 document.onclick = async (e) => {
   const b = e.target.closest("[data-a]"),
@@ -779,11 +946,40 @@ document.onclick = async (e) => {
       case "reset":
         render(2);
         break;
+      case "remove": {
+        const record = jobs.find((j) => j.kind === "analysis" && j.id === id);
+        if (!user || !record) return;
+        modal(
+          "删除分析记录？",
+          `<div class="stack"><p>删除《${esc(record.title)}》后，原图、报告和逐题数据将从错题本及统计中移除，无法在页面恢复。已创建的巩固试卷保留。</p>${record.status === "processing" ? "<small>将停止本地分析，已发出的模型请求仍可能计费。</small>" : ""}<div class="error" role="alert"></div><div class="pair"><button class="outline" data-a="close">取消</button><button id="confirmRemove" class="primary">确认删除</button></div></div>`,
+        );
+        const confirm = $("#confirmRemove");
+        confirm.onclick = async () => {
+          confirm.disabled = true;
+          try {
+            await api("jobs/" + id, undefined, "DELETE");
+            refreshVersion++;
+            jobs = jobs.filter((j) => j.id !== id);
+            if (selected?.id === id) selected = null;
+            if (confirm.isConnected) dialog.close();
+            list();
+            toast("已删除分析记录");
+          } catch (err) {
+            if (confirm.isConnected)
+              dialog.querySelector(".error").textContent = err.message;
+            confirm.disabled = false;
+          }
+        };
+        break;
+      }
       case "view":
         view(id);
         break;
+      case "compact":
       case "retry":
-        await api("jobs/" + selected.id + "/retry", {});
+        await api("jobs/" + selected.id + "/retry", {
+          compact: a === "compact",
+        });
         await refresh();
         list();
         dialog.close();

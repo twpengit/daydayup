@@ -8,7 +8,7 @@ if [[ -n "${1:-}" ]]; then
   opts+=(-i "$keyfile" -o IdentitiesOnly=yes)
 fi
 cd "$(dirname "$0")"
-hash=0dd3854541646b32121411a6c4501a8298ef845f6ef6b7606b968b0007646125
+hash=5c613789836fc137e357e9d4f49f63aa5355253ec09299941ad4ef7836515481
 echo "$hash  shiti-full.tar.gz" | shasum -a 256 -c -
 name=shiti-full-$RANDOM-$RANDOM
 scp "${opts[@]}" shiti-full.tar.gz "$target:$name.tar.gz"

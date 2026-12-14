@@ -3,7 +3,7 @@ const test = require("node:test"),
   fs = require("node:fs"),
   os = require("node:os"),
   { spawn } = require("node:child_process");
-test("MiniMax 多图分析、权限、事务回滚、失败重试、分批组卷与 PDF 下载", async (t) => {
+test("GPTsAPI 多图分析、权限、事务回滚、失败重试、分批组卷与 PDF 下载", async (t) => {
   const dir = fs.mkdtempSync(os.tmpdir() + "/study-");
   const port = 34000 + Math.floor(Math.random() * 1000);
   const child = spawn(
@@ -16,7 +16,7 @@ test("MiniMax 多图分析、权限、事务回滚、失败重试、分批组卷
         PORT: port,
         TRUST_LOOPBACK: "1",
         SECURE_COOKIE: "auto",
-        MINIMAX_MODEL: "MiniMax-M4",
+        MINIMAX_MODEL: "obsolete",
         API_KEY: "mock-token",
         ADMIN_PASSWORD: "testpass",
       },
@@ -37,10 +37,10 @@ test("MiniMax 多图分析、权限、事务回滚、失败重试、分批组卷
     }
   }
   let cookie = "";
-  async function call(path, data, status = 200, worker = false) {
+  async function call(path, data, status = 200, worker = false, method) {
     const form = data instanceof FormData;
     const r = await fetch(base + path, {
-      method: data ? "POST" : "GET",
+      method: method || (data ? "POST" : "GET"),
       headers: {
         "X-App": "study",
         ...(!form && { "Content-Type": "application/json" }),
@@ -60,7 +60,7 @@ test("MiniMax 多图分析、权限、事务回滚、失败重试、分批组卷
   await call("login", { name: "admin", password: "testpass" });
   const admin = cookie;
   assert.match(admin, /^sid_http=/);
-  assert.equal((await call("health")).processing, "minimax");
+  assert.equal((await call("health")).processing, "gptsapi");
   const secureHeaders = {
     "X-App": "study",
     "X-Forwarded-Proto": "https",
@@ -92,9 +92,13 @@ test("MiniMax 多图分析、权限、事务回滚、失败重试、分批组卷
   );
   const student = { name: "学生", password: "12345678" };
   await call("users", student);
-  const meta = { title: "期中", subject: "数学", grade: "八年级" };
+  const meta = { title: "期中", subject: "数学", grade: "高一" };
   const f = new FormData();
-  for (const [k, v] of Object.entries({ ...meta, kind: "analysis" }))
+  for (const [k, v] of Object.entries({
+    title: meta.title,
+    subject: "",
+    kind: "analysis",
+  }))
     f.set(k, v);
   for (let i = 0; i < 2; i++)
     f.append(
@@ -108,9 +112,22 @@ test("MiniMax 多图分析、权限、事务回滚、失败重试、分批组卷
       ]),
       "a.png",
     );
-  await call("jobs", f, 201);
+  f.set("requestId", "0123456789abcdef0123456789abcdef");
+  const receipt = await call("jobs", f, 201);
+  assert.equal(receipt.job.subject, "自动识别");
+  assert.equal(receipt.job.grade, "高一");
+  assert.equal(receipt.job.status, "pending");
+  assert.equal(receipt.job.photos.length, 2);
+  assert.equal((await call("jobs", f)).id, receipt.id);
+  assert.equal((await call("jobs")).length, 1);
+  const lookup = "submissions/" + f.get("requestId");
+  assert.equal((await call(lookup)).id, receipt.id);
+  const remove = (id, status = 200) =>
+    call("jobs/" + id, undefined, status, false, "DELETE");
   cookie = "";
   await call("login", student);
+  assert.equal(await call(lookup), null);
+  await remove(1, 404);
   await call("users", student, 403);
   assert.deepEqual(await call("jobs"), []);
   await call("files/1/2", null, 404);
@@ -133,6 +150,10 @@ test("MiniMax 多图分析、权限、事务回滚、失败重试、分批组卷
   assert.equal(job.questions[0].page, 2);
   assert.match(job.questions[0].rootCause, /定义域/);
   assert.equal(job.questions[1].rootCause, "");
+  assert.match(job.questions[0].reflection.mindset, /函数/);
+  assert.equal(job.questions[1].reflection, null);
+  assert.equal(job.subject, "数学");
+  assert.equal(job.grade, "高一");
   assert.equal(job.accuracy, 50);
   assert.equal(job.questions.length, 2);
   const options = {
@@ -157,6 +178,25 @@ test("MiniMax 多图分析、权限、事务回滚、失败重试、分批组卷
   );
   assert.equal(pdf.subarray(0, 5).toString(), "%PDF-");
   assert(pdf.length > 4000);
+  await remove(2, 404);
+  await remove(1);
+  assert.equal(await call(lookup), null);
+  await call("files/1/1", null, 404);
+  await call("jobs/1/retry", {}, 400);
+  assert.deepEqual(
+    (await call("jobs")).map((j) => j.id),
+    [2],
+  );
+  await call("jobs", options, 400);
+  const last = await call("jobs", f, 201);
+  await remove(last.id);
+  const next = await call("jobs", f, 201);
+  assert(next.id > last.id);
+  await remove(next.id);
+  assert.deepEqual(
+    (await call("jobs")).map((j) => j.id),
+    [2],
+  );
   await call("logout", {});
   await call("jobs", null, 401);
 });
@@ -165,7 +205,7 @@ test("升级不自动发送旧试卷，未配置密钥时禁用提交", async (t
   const { DatabaseSync } = require("node:sqlite");
   const dir = fs.mkdtempSync(os.tmpdir() + "/study-upgrade-");
   const db = new DatabaseSync(dir + "/store.sqlite");
-  db.exec(`PRAGMA user_version=1;
+  db.exec(`PRAGMA user_version=2;
  CREATE TABLE questions(job INTEGER,num INTEGER,page INTEGER,type TEXT,points TEXT,correct INTEGER,category TEXT,reason TEXT,solution TEXT,PRIMARY KEY(job,num));
  INSERT INTO questions VALUES(2,1,1,'选择题','["函数"]',0,'旧分类','旧原因','旧解析');
  CREATE TABLE jobs(id INTEGER PRIMARY KEY,user TEXT,kind TEXT,title TEXT,subject TEXT,grade TEXT,created TEXT,status TEXT DEFAULT 'pending',details TEXT,lease TEXT,until INTEGER,report TEXT,accuracy REAL,analyzed TEXT,error TEXT);
@@ -222,8 +262,8 @@ test("升级不自动发送旧试卷，未配置密钥时禁用提交", async (t
   );
 });
 
-test("MiniMax 只接受最终消息和完整结构，拒绝截断或错误类型", async (t) => {
-  const ai = require("./minimax");
+test("GPTsAPI 只接受最终消息和完整结构，拒绝截断或错误类型", async (t) => {
+  const ai = require("./model");
   const image = await require("sharp")({
     create: { width: 30, height: 30, channels: 3, background: "white" },
   })
@@ -262,15 +302,26 @@ test("MiniMax 只接受最终消息和完整结构，拒绝截断或错误类型
   assert.equal(partial.questions.length, 16);
   assert.match(partial.report, /仅统计/);
   body.output_text = JSON.stringify({
+    subject: "英语",
     report: "单题批改",
     problem: "",
     questions: [questions[15]],
   });
+  assert.equal((await analyze()).subject, "数学");
+  assert.equal(
+    (
+      await ai.analyze(
+        { subject: "自动识别", grade: "高一", photos: [1] },
+        () => image,
+      )
+    ).subject,
+    "英语",
+  );
   assert.equal((await analyze()).questions[0].solution, "第16题 正确");
 });
 
-test("MiniMax 区分连接失败、流中断、响应读取超时且隐藏原始错误", async (t) => {
-  const ai = require("./minimax");
+test("GPTsAPI 区分连接失败、流中断、响应读取超时且隐藏原始错误", async (t) => {
+  const ai = require("./model");
   const job = { details: { sources: [], count: 1 } };
   const stream = (data) =>
     new Response(data, { headers: { "Content-Type": "text/event-stream" } });
@@ -325,4 +376,85 @@ test("MiniMax 区分连接失败、流中断、响应读取超时且隐藏原始
       e.phase === "接收响应" &&
       e.message.includes("耗时"),
   );
+});
+
+test("504 不自动重试，手动小批量按原页码合并，巩固分批生成", async (t) => {
+  const ai = require("./model");
+  const image = await require("sharp")({
+    create: { width: 40, height: 40, channels: 3, background: "white" },
+  })
+    .png()
+    .toBuffer();
+  const j = {
+    photos: [1, 2, 3],
+    details: { compact: true, count: 5, sources: [] },
+  };
+  let calls = 0;
+  const sizes = [];
+  t.mock.method(global, "fetch", async (url, opts) => {
+    const b = JSON.parse(opts.body);
+    calls++;
+    if (calls === 1)
+      return new Response("private", {
+        status: 504,
+        headers: { "x-request-id": "trace-1234" },
+      });
+    const input = b.input[0].content;
+    if (b.instructions.includes("exam_analysis")) {
+      assert.equal(input.filter((p) => p.type === "input_image").length, 1);
+      const questions =
+        calls === 3
+          ? []
+          : [
+              {
+                page: 1,
+                type: "填空题",
+                correct: true,
+                points: ["代数"],
+                reason: "",
+                category: "",
+                rootCause: "",
+                solution: "正确",
+              },
+            ];
+      return Response.json({
+        status: "completed",
+        output_text: JSON.stringify({
+          subject: "物理",
+          questions,
+          report: "简报",
+          problem: "",
+        }),
+      });
+    }
+    const n = Number(b.instructions.match(/恰好 (\d+) 道/)[1]);
+    sizes.push(n);
+    return Response.json({
+      status: "completed",
+      output_text: JSON.stringify({
+        questions: Array.from({ length: n }, (_, i) => ({
+          question: "题" + calls + "-" + i,
+          answer: "解",
+        })),
+      }),
+    });
+  });
+  await assert.rejects(
+    ai.analyze(j, () => image),
+    (e) =>
+      e.code === "HTTP_504" &&
+      e.trace === "trace-1234" &&
+      !e.message.includes("private") &&
+      e.message.includes("网关"),
+  );
+  assert.equal(calls, 1);
+  const result = await ai.analyze(j, () => image);
+  assert.equal(result.subject,"物理");
+  assert.deepEqual(
+    result.questions.map((q) => q.page),
+    [1, 3],
+  );
+  assert.match(result.report, /第 2 页 · 未识别/);
+  await ai.generate(j);
+  assert.deepEqual(sizes, [3, 2]);
 });

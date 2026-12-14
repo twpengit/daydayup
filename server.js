@@ -3,7 +3,7 @@ const express = require("express"),
   { DatabaseSync } = require("node:sqlite"),
   crypto = require("crypto"),
   fs = require("fs");
-const ai = require("./minimax");
+const ai = require("./model");
 const app = express(),
   dir = process.env.DATA_DIR || "data";
 if (process.env.TRUST_LOOPBACK === "1") app.set("trust proxy", "loopback");
@@ -20,6 +20,9 @@ db.exec(`PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,hash TEXT,admin INTEGER);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,user TEXT,expires INTEGER);
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,user TEXT,kind TEXT,title TEXT,subject TEXT,grade TEXT,created TEXT,status TEXT DEFAULT 'pending',details TEXT,lease TEXT,until INTEGER,report TEXT,accuracy REAL,analyzed TEXT,error TEXT);
+CREATE TABLE IF NOT EXISTS jobSequence(singleton INTEGER PRIMARY KEY, lastId INTEGER);
+INSERT OR IGNORE INTO jobSequence VALUES(1,0);
+CREATE TABLE IF NOT EXISTS submissions(user TEXT,requestId TEXT,job INTEGER,PRIMARY KEY(user,requestId));
 CREATE TABLE IF NOT EXISTS files(job INTEGER,page INTEGER,mime TEXT,body BLOB,PRIMARY KEY(job,page));
 CREATE TABLE IF NOT EXISTS questions(job INTEGER,num INTEGER,page INTEGER,type TEXT,points TEXT,correct INTEGER,category TEXT,reason TEXT,solution TEXT,PRIMARY KEY(job,num));`);
 const sql = (s) => db.prepare(s);
@@ -31,6 +34,12 @@ if (
   db.exec(
     "ALTER TABLE questions ADD COLUMN rootCause TEXT NOT NULL DEFAULT ''",
   );
+if (
+  !sql("PRAGMA table_info(questions)")
+    .all()
+    .some((c) => c.name === "reflection")
+)
+  db.exec("ALTER TABLE questions ADD COLUMN reflection TEXT");
 function transaction(fn) {
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -126,7 +135,12 @@ app.use("/api/worker", (req, res) =>
   res.status(410).json({ error: "已停用外部任务接口" }),
 );
 app.get("/api/health", (req, res) =>
-  res.json({ ok: true, processing: "minimax", configured: ai.configured }),
+  res.json({
+    ok: true,
+    processing: "gptsapi",
+    configured: ai.configured,
+    version: "subject-v3",
+  }),
 );
 const now = () => new Date().toISOString();
 function job(id) {
@@ -138,10 +152,15 @@ function job(id) {
     .all(id)
     .map((x) => "/api/files/" + id + "/" + x.page);
   j.questions = sql(
-    "SELECT num,page,type,points,correct,category,reason,solution,rootCause FROM questions WHERE job=? ORDER BY num",
+    "SELECT num,page,type,points,correct,category,reason,solution,rootCause,reflection FROM questions WHERE job=? ORDER BY num",
   )
     .all(id)
-    .map((q) => ({ ...q, points: JSON.parse(q.points), correct: !!q.correct }));
+    .map((q) => ({
+      ...q,
+      reflection: JSON.parse(q.reflection || "null"),
+      points: JSON.parse(q.points),
+      correct: !!q.correct,
+    }));
   return j;
 }
 function finish(id, b) {
@@ -176,7 +195,7 @@ function finish(id, b) {
           "第 " + (i + 1) + " 题数据不完整",
         );
         sql(
-          "INSERT INTO questions(job,num,page,type,points,correct,category,reason,solution,rootCause) VALUES(?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO questions(job,num,page,type,points,correct,category,reason,solution,rootCause,reflection) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         ).run(
           id,
           i + 1,
@@ -188,6 +207,7 @@ function finish(id, b) {
           q.correct ? "" : q.reason,
           q.solution,
           q.correct ? "" : q.rootCause,
+          q.correct ? null : JSON.stringify(q.reflection),
         );
       });
       const accuracy =
@@ -199,12 +219,13 @@ function finish(id, b) {
         "分析时间格式错误",
       );
       sql(
-        "UPDATE jobs SET report=?,accuracy=?,analyzed=?,title=? WHERE id=?",
+        "UPDATE jobs SET report=?,accuracy=?,analyzed=?,title=?,subject=? WHERE id=?",
       ).run(
         b.report,
         accuracy,
         b.analyzed ? new Date(b.analyzed).toISOString() : now(),
         str(b.title) ? b.title : j.title,
+        b.subject,
         id,
       );
     } else {
@@ -221,17 +242,18 @@ function finish(id, b) {
 }
 
 // Single-process SQLite queue. Never repeat a potentially billed request after a crash.
-if (db.prepare("PRAGMA user_version").get().user_version < 2) {
+if (db.prepare("PRAGMA user_version").get().user_version < 3) {
   transaction(() => {
     db.exec(
-      "UPDATE jobs SET status='failed',lease=NULL,until=NULL,error='处理方式已更新。重新提交将发送至 MiniMax，可能产生费用。' WHERE status IN ('pending','processing'); PRAGMA user_version=2",
+      "UPDATE jobs SET status='failed',lease=NULL,until=NULL,error='处理方式已更新。重新提交将发送至 GPTsAPI，可能产生费用。' WHERE status IN ('pending','processing'); PRAGMA user_version=3",
     );
   });
 }
 db.exec(
   "UPDATE jobs SET status='failed',error='服务重启中断了处理，请确认后重新提交。' WHERE status='processing'",
 );
-let busy = false;
+let busy = false,
+  running;
 async function drain() {
   if (busy || !ai.configured) return;
   busy = true;
@@ -244,6 +266,9 @@ async function drain() {
       const id = next.id;
       try {
         const j = job(id);
+        const controller = new AbortController();
+        running = { id, controller };
+        j.signal = controller.signal;
         const result =
           j.kind === "analysis"
             ? await ai.analyze(j, (page) =>
@@ -255,8 +280,9 @@ async function drain() {
                 ),
               )
             : await ai.generate(j);
-        finish(id, result);
+        if (!controller.signal.aborted) finish(id, result);
       } catch (e) {
+        if (running?.controller.signal.aborted) continue;
         const message =
           e instanceof ai.TaskError
             ? e.message
@@ -265,13 +291,21 @@ async function drain() {
           "Task failed",
           id,
           e instanceof ai.TaskError && e.code
-            ? [e.code, e.phase, e.elapsedMs + "ms"].join(" ")
+            ? [
+                e.code,
+                e.phase,
+                e.elapsedMs + "ms",
+                e.operation,
+                e.trace ? "request_id=" + e.trace : "",
+              ].join(" ")
             : e.name,
         );
         sql("UPDATE jobs SET status='failed',error=? WHERE id=?").run(
           message,
           id,
         );
+      } finally {
+        running = null;
       }
     }
   } finally {
@@ -284,7 +318,7 @@ function enqueue() {
   );
 }
 function ready(user) {
-  check(ai.configured, "请管理员在服务器配置 MiniMax 的 API_KEY 环境变量", 503);
+  check(ai.configured, "请管理员在服务器配置 GPTsAPI 的 API_KEY 环境变量", 503);
   check(
     sql(
       "SELECT COUNT(*) AS n FROM jobs WHERE user=? AND status IN ('processing','pending')",
@@ -338,20 +372,72 @@ const jobs = (user) =>
     .all(user)
     .map((r) => job(r.id));
 app.get("/api/jobs", (req, res) => res.json(jobs(req.user.name)));
+app.get("/api/submissions/:requestId", (req, res) => {
+  const found = sql(
+    "SELECT job FROM submissions WHERE user=? AND requestId=?",
+  ).get(req.user.name, req.params.requestId);
+  res.json(found ? { id: found.job, job: job(found.job) } : null);
+});
+app.delete("/api/jobs/:id", (req, res) => {
+  const id = Number(req.params.id);
+  check(Number.isSafeInteger(id) && id > 0, "记录不存在", 404);
+  transaction(() => {
+    check(
+      sql("DELETE FROM jobs WHERE id=? AND user=? AND kind='analysis'").run(
+        id,
+        req.user.name,
+      ).changes,
+      "记录不存在",
+      404,
+    );
+    for (const table of ["files", "questions", "submissions"])
+      sql("DELETE FROM " + table + " WHERE job=?").run(id);
+    sql("UPDATE jobSequence SET lastId=max(lastId,?) WHERE singleton=1").run(
+      id,
+    );
+  });
+  if (running?.id === id) running.controller.abort();
+  res.json({ ok: true });
+});
 app.post("/api/jobs/:id/retry", (req, res) => {
   ready(req.user.name);
   check(
     sql(
-      "UPDATE jobs SET status='pending',error=NULL WHERE id=? AND user=? AND status='failed'",
-    ).run(req.params.id, req.user.name).changes,
+      "UPDATE jobs SET status='pending',error=NULL,details=json_set(details,'$.compact',json(?)) WHERE id=? AND user=? AND status='failed'",
+    ).run(
+      req.body?.compact === true ? "true" : "false",
+      req.params.id,
+      req.user.name,
+    ).changes,
   );
   enqueue();
   res.json({ ok: true });
 });
 app.post("/api/jobs", upload.array("photos", 12), (req, res) => {
+  const requestId =
+    req.body.kind === "analysis" ? req.body.requestId : undefined;
+  if (requestId !== undefined) {
+    check(
+      typeof requestId === "string" && /^[a-f0-9]{32}$/.test(requestId),
+      "提交标识无效",
+    );
+    const previous = sql(
+      "SELECT job FROM submissions WHERE user=? AND requestId=?",
+    ).get(req.user.name, requestId);
+    if (previous) return res.json({ id: previous.job, job: job(previous.job) });
+  }
   ready(req.user.name);
-  const { title, subject, grade, kind, from, to, point, category, count } =
-    req.body;
+  const { title, kind, from, to, point, category, count } = req.body;
+  const subject =
+    kind === "analysis" &&
+    (req.body.subject === undefined || req.body.subject === "")
+      ? "自动识别"
+      : req.body.subject;
+  const grade =
+    kind === "analysis" &&
+    (req.body.grade === undefined || req.body.grade === "")
+      ? "高一"
+      : req.body.grade;
   check(
     str(title) && str(subject, 30) && str(grade, 30),
     "请填写名称、学科和年级",
@@ -392,14 +478,21 @@ app.post("/api/jobs", upload.array("photos", 12), (req, res) => {
               (!point || q.points.includes(point)) &&
               (!category || q.category === category),
           )
-          .map((q) => ({ ...q, title: j.title, photo: j.photos[q.page - 1] }));
+          .map(({ type, points, category, reason, rootCause, solution }) => ({
+            type,
+            points,
+            category,
+            reason,
+            rootCause,
+            solution,
+          }));
       });
     check(sources.length, "没有符合条件的错题");
     details = { from, to, point, category, count: +count, sources };
   }
   const id = transaction(() => {
     const id = sql(
-      "INSERT INTO jobs(user,kind,title,subject,grade,created,details) VALUES(?,?,?,?,?,?,?)",
+      "INSERT INTO jobs(id,user,kind,title,subject,grade,created,details) VALUES((SELECT max(lastId,coalesce((SELECT max(id) FROM jobs),0))+1 FROM jobSequence WHERE singleton=1),?,?,?,?,?,?,?)",
     ).run(
       req.user.name,
       kind,
@@ -422,10 +515,18 @@ app.post("/api/jobs", upload.array("photos", 12), (req, res) => {
         check(mime, "仅支持 JPG、PNG 和 WebP");
         sql("INSERT INTO files VALUES(?,?,?,?)").run(id, i + 1, mime, b);
       });
+    if (requestId)
+      sql("INSERT INTO submissions VALUES(?,?,?)").run(
+        req.user.name,
+        requestId,
+        id,
+      );
     return id;
   });
+  res.status(201).json(requestId ? { id, job: job(id) } : { id });
+  if (kind === "analysis")
+    console.info("Analysis accepted", id, "photos", req.files.length);
   enqueue();
-  res.status(201).json({ id });
 });
 app.use((err, req, res, next) => {
   if (!err.status && !(err instanceof multer.MulterError)) console.error(err);

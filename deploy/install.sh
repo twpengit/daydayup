@@ -6,9 +6,9 @@ ip=124.220.190.67
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y nginx curl python3-venv sqlite3 fonts-noto-cjk
-bash configure-minimax.sh --keep
+bash configure-gptsapi.sh --keep
 install -d -m 755 /opt/shiti /var/www/shiti-acme
-cp -R server.js minimax.js configure-minimax.sh public node_modules runtime package.json /opt/shiti/
+cp -R server.js model.js configure-gptsapi.sh public node_modules runtime package.json /opt/shiti/
 chown -R root:root /opt/shiti
 chmod -R a+rX,go-w /opt/shiti
 /opt/shiti/runtime/bin/node -e 'require("node:sqlite")'
@@ -19,7 +19,7 @@ Description=Shiti web app
 After=network.target
 [Service]
 User=shiti
-EnvironmentFile=/etc/shiti/minimax.env
+EnvironmentFile=/etc/shiti/gptsapi.env
 WorkingDirectory=/opt/shiti
 StateDirectory=shiti
 StateDirectoryMode=0700

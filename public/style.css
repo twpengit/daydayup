@@ -914,3 +914,40 @@ iframe {
   transform-origin: top left;
   height: 64vh;
 }
+form .primary.uploading:disabled {
+  background: var(--blue);
+  opacity: 1;
+  color: white;
+  cursor: progress;
+}
+#cancelUpload {
+  color: var(--blue);
+  padding: 8px;
+}
+.rowActions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  white-space: nowrap;
+}
+.removeRecord {
+  color: #bd3c35;
+  min-height: 36px;
+}
+#confirmRemove {
+  background: #bd3c35;
+}
+.reflection {
+  background: #eff6ff;
+  padding: 12px;
+  border-radius: 10px;
+  margin: 12px 0;
+}
+.reflection strong,
+.reflection > b {
+  color: #2451a6;
+}
+.reflection p {
+  margin: 6px 0 0;
+}
